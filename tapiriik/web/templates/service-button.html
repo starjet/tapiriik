@@ -3,15 +3,15 @@
 <div class="serviceOuter">
 	<div class="service{% if inactive %} inactive {% endif %} {% if provider.ID in user.ConnectedServices|svc_ids and provider.ID not in config.disabled_services %} connected {% endif %}" id="{{ provider.ID }}">
 		{% if not user or provider.ID not in user.ConnectedServices|svc_ids %}
-			{% if provider.ID not in config.disabled_services %}
+			{% if provider.UserAuthorizationURL and provider.ID not in config.disabled_services %}
 				<a href="{{ provider.UserAuthorizationURL }}" class="authDialog" service="{{ provider.ID }}">
 			{% endif %}
 		{% endif %}
 			<div class="button">
-				<div class="icon"><img lgsrc="{{ STATIC_URL }}img/services/{{ provider.ID }}_l.png" src="{% if provider.ID == "strava" %}{{ STATIC_URL }}img/services/{{ provider.ID }}_connect.png{% else %}{{ STATIC_URL }}img/services/{{ provider.ID }}.png{% endif %}" alt="Sync with {{ provider.DisplayName }}"/></div>
+				<div class="icon">{% if provider.ID == "localarchive" %}{{ provider.DisplayName }}{% else %}<img lgsrc="{{ STATIC_URL }}img/services/{{ provider.ID }}_l.png" src="{% if provider.ID == "strava" %}{{ STATIC_URL }}img/services/{{ provider.ID }}_connect.png{% else %}{{ STATIC_URL }}img/services/{{ provider.ID }}.png{% endif %}" alt="Sync with {{ provider.DisplayName }}"/>{% endif %}</div>
 			</div>
 		{% if not user or provider.ID not in user.ConnectedServices|svc_ids %}
-			{% if provider.ID not in config.disabled_services %}
+			{% if provider.UserAuthorizationURL and provider.ID not in config.disabled_services %}
 				</a>
 			{% endif %}
 		{% endif %}
@@ -44,7 +44,7 @@
 							{% endif %}
 						{% else %}
 							<div class="row">
-							<a href="{{ provider.UserAuthorizationURL }}" class="authDialog control" id="login" service="{{ provider.ID }}">Connect</a>
+							{% if provider.UserAuthorizationURL %}<a href="{{ provider.UserAuthorizationURL }}" class="authDialog control" id="login" service="{{ provider.ID }}">Connect</a>{% endif %}
 							</div>
 						{% endif %}
 					{% endif %}

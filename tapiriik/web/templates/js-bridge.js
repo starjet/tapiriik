@@ -9,7 +9,7 @@ tapiriik.MinimumSyncInterval = {{ config.minimumSyncInterval }};
 	ID: "{{ user|dict_get:'_id' }}",
 	Timezone: "{{ user|dict_get:'Timezone' }}",
 	Substitute: {{ user.Substitute|lower }},
-	AutoSyncActive: {{ user|has_active_payment|lower }},
+	AutoSyncActive: {% if config.local_archive %}true{% else %}{{ user|has_active_payment|lower }}{% endif %},
 	Config: {{ user.Config|json|safe }}
 };
 {% endif %}

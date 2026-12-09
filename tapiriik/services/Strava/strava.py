@@ -1,7 +1,9 @@
 from tapiriik.settings import WEB_ROOT, STRAVA_CLIENT_SECRET, STRAVA_CLIENT_ID, STRAVA_RATE_LIMITS
 from tapiriik.services.service_base import ServiceAuthenticationType, ServiceBase
 from tapiriik.services.service_record import ServiceRecord
-from tapiriik.database import cachedb, db
+from tapiriik.database import cachedb, db, redis
+from tapiriik.settings import LOCAL_ARCHIVE_ROOT
+from .quota import StravaQuota
 from tapiriik.services.interchange import UploadedActivity, ActivityType, ActivityStatistic, ActivityStatisticUnit, Waypoint, WaypointType, Location, Lap
 from tapiriik.services.api import APIException, UserException, UserExceptionType, APIExcludeActivity
 from tapiriik.services.fit import FITIO
@@ -10,6 +12,8 @@ from django.core.urlresolvers import reverse
 from datetime import datetime, timedelta
 from urllib.parse import urlencode
 import calendar
+from hmac import compare_digest
+from uuid import uuid4
 import requests
 import os
 import logging
@@ -28,14 +32,16 @@ class StravaService(ServiceBase):
     UserProfileURL = "http://www.strava.com/athletes/{0}"
     UserActivityURL = "http://app.strava.com/activities/{1}"
     AuthenticationNoFrame = True  # They don't prevent the iframe, it just looks really ugly.
-    PartialSyncRequiresTrigger = True
+    PartialSyncRequiresTrigger = not LOCAL_ARCHIVE_ROOT
+    ReceivesActivities = not LOCAL_ARCHIVE_ROOT
+    ConfigurationDefaults = {"sync_private": True} if LOCAL_ARCHIVE_ROOT else {}
     PartialSyncTriggerStatusCode = 200
-    PartialSyncTriggerRequiresSubscription = True
+    PartialSyncTriggerRequiresSubscription = not LOCAL_ARCHIVE_ROOT
     LastUpload = None
 
     SupportsHR = SupportsCadence = SupportsTemp = SupportsPower = True
 
-    SupportsActivityDeletion = True
+    SupportsActivityDeletion = not LOCAL_ARCHIVE_ROOT
 
     # For mapping common->Strava; no ambiguity in Strava activity type
     _activityTypeMappings = {
@@ -95,17 +101,35 @@ class StravaService(ServiceBase):
         return "https://www.strava.com/activities/%d" % uploadId
 
     def WebInit(self):
-        params = {'scope':'activity:write,activity:read_all',
+        if LOCAL_ARCHIVE_ROOT:
+            self.UserAuthorizationURL = reverse("oauth_redirect", kwargs={"service": self.ID})
+        else:
+            self.UserAuthorizationURL = self._authorization_url()
+
+    def GenerateUserAuthorizationURL(self, session, level=None):
+        if not LOCAL_ARCHIVE_ROOT:
+            return self.UserAuthorizationURL
+        state = uuid4().hex
+        session["local_archive_strava_state"] = state
+        return self._authorization_url(state)
+
+    def _authorization_url(self, state=None):
+        params = {'scope': 'read,activity:read_all' if LOCAL_ARCHIVE_ROOT else 'activity:write,activity:read_all',
                   'client_id':STRAVA_CLIENT_ID,
                   'response_type':'code',
                   'redirect_uri':WEB_ROOT + reverse("oauth_return", kwargs={"service": "strava"}),
                   "approval_prompt": "auto"
         }
-        self.UserAuthorizationURL = \
-           "https://www.strava.com/oauth/authorize?" + urlencode(params)
+        if state is not None:
+            params["state"] = state
+        return "https://www.strava.com/oauth/authorize?" + urlencode(params)
 
     def _requestWithAuth(self, reqLambda, serviceRecord):
-        self._globalRateLimit()
+        quota = StravaQuota(redis, STRAVA_CLIENT_ID) if LOCAL_ARCHIVE_ROOT else None
+        if quota:
+            quota.check(datetime.utcnow())
+        else:
+            self._globalRateLimit()
 
         session = requests.Session()
 
@@ -118,7 +142,9 @@ class StravaService(ServiceBase):
                 "refresh_token": refreshToken,
                 "client_id": STRAVA_CLIENT_ID,
                 "client_secret": STRAVA_CLIENT_SECRET,
-            })
+            }, timeout=30)
+            if quota and response.status_code == 429:
+                quota.observe(response, datetime.utcnow())
             if response.status_code != 200:
                 raise APIException("No authorization to refresh token", block=True, user_exception=UserException(UserExceptionType.Authorization, intervention_required=True))
             data = response.json()
@@ -130,14 +156,27 @@ class StravaService(ServiceBase):
             serviceRecord.Authorization.update(authorizationData)
             db.connections.update({"_id": serviceRecord._id}, {"$set": {"Authorization": authorizationData}})
 
-        session.headers.update({"Authorization": "access_token %s" % serviceRecord.Authorization["AccessToken"]})
-        return reqLambda(session)
+        session.headers.update({"Authorization": "Bearer %s" % serviceRecord.Authorization["AccessToken"]})
+        try:
+            response = reqLambda(session)
+        finally:
+            session.close()
+        if quota:
+            quota.observe(response, datetime.utcnow())
+        return response
 
     def RetrieveAuthorizationToken(self, req, level):
         code = req.GET.get("code")
+        if LOCAL_ARCHIVE_ROOT:
+            expected = req.session.pop("local_archive_strava_state", "")
+            supplied = req.GET.get("state", "")
+            if not expected or len(supplied) != len(expected) or not re.match(r"^[0-9a-f]+$", supplied) or not compare_digest(expected, supplied):
+                raise APIException("Invalid Strava OAuth state. Start the login again.")
+            if "activity:read_all" not in req.GET.get("scope", "").split(","):
+                raise APIException("Grant activity access to use the local archive.")
         params = {"grant_type": "authorization_code", "code": code, "client_id": STRAVA_CLIENT_ID, "client_secret": STRAVA_CLIENT_SECRET, "redirect_uri": WEB_ROOT + reverse("oauth_return", kwargs={"service": "strava"})}
 
-        response = requests.post("https://www.strava.com/oauth/token", data=params)
+        response = requests.post("https://www.strava.com/oauth/token", data=params, timeout=30)
         if response.status_code != 200:
             raise APIException("Invalid code")
         data = response.json()
@@ -158,15 +197,26 @@ class StravaService(ServiceBase):
         activities = []
         exclusions = []
         before = earliestDate = None
+        page = 1
+        seen = set()
 
         while True:
-            if before is not None and before < 0:
+            if not LOCAL_ARCHIVE_ROOT and before is not None and before < 0:
                 break # Caused by activities that "happened" before the epoch. We generally don't care about those activities...
             logger.debug("Req with before=" + str(before) + "/" + str(earliestDate))
-            resp = self._requestWithAuth(lambda session: session.get("https://www.strava.com/api/v3/athletes/" + str(svcRecord.ExternalID) + "/activities", params={"before": before}), svcRecord)
+            if LOCAL_ARCHIVE_ROOT:
+                url = "https://www.strava.com/api/v3/athlete/activities"
+                params = {"page": page, "per_page": 200 if exhaustive else 50}
+            else:
+                url = "https://www.strava.com/api/v3/athletes/{}/activities".format(svcRecord.ExternalID)
+                params = {"before": before}
+            resp = self._requestWithAuth(
+                lambda session: session.get(url, params=params, timeout=30), svcRecord)
             if resp.status_code == 401:
                 raise APIException("No authorization to retrieve activity list", block=True, user_exception=UserException(UserExceptionType.Authorization, intervention_required=True))
 
+            if LOCAL_ARCHIVE_ROOT:
+                resp.raise_for_status()
             earliestDate = None
 
             try:
@@ -178,8 +228,18 @@ class StravaService(ServiceBase):
                 break  # No more activities to see
 
             for ride in reqdata:
+                if LOCAL_ARCHIVE_ROOT:
+                    if ride["id"] in seen:
+                        continue
+                    seen.add(ride["id"])
                 activity = UploadedActivity()
-                activity.TZ = pytz.timezone(re.sub("^\([^\)]+\)\s*", "", ride["timezone"]))  # Comes back as "(GMT -13:37) The Stuff/We Want""
+                timezone = re.sub(r"^\([^\)]+\)\s*", "", ride["timezone"] or "UTC")
+                try:
+                    activity.TZ = pytz.timezone(timezone)
+                except pytz.UnknownTimeZoneError:
+                    if not LOCAL_ARCHIVE_ROOT:
+                        raise
+                    activity.TZ = pytz.utc
                 activity.StartTime = pytz.utc.localize(datetime.strptime(ride["start_date"], "%Y-%m-%dT%H:%M:%SZ"))
                 logger.debug("\tActivity s/t %s: %s" % (activity.StartTime, ride["name"]))
                 if not earliestDate or activity.StartTime < earliestDate:
@@ -188,13 +248,15 @@ class StravaService(ServiceBase):
 
                 activity.EndTime = activity.StartTime + timedelta(0, ride["elapsed_time"])
                 activity.ServiceData = {"ActivityID": ride["id"], "Manual": ride["manual"]}
+                if LOCAL_ARCHIVE_ROOT:
+                    activity.ServiceData["Summary"] = ride
 
-                if ride["type"] not in self._reverseActivityTypeMappings:
+                if not LOCAL_ARCHIVE_ROOT and ride["type"] not in self._reverseActivityTypeMappings:
                     exclusions.append(APIExcludeActivity("Unsupported activity type %s" % ride["type"], activity_id=ride["id"], user_exception=UserException(UserExceptionType.Other)))
                     logger.debug("\t\tUnknown activity")
                     continue
 
-                activity.Type = self._reverseActivityTypeMappings[ride["type"]]
+                activity.Type = self._reverseActivityTypeMappings.get(ride["type"], ActivityType.Other)
                 activity.Stats.Distance = ActivityStatistic(ActivityStatisticUnit.Meters, value=ride["distance"])
                 if "max_speed" in ride or "average_speed" in ride:
                     activity.Stats.Speed = ActivityStatistic(ActivityStatisticUnit.MetersPerSecond, avg=ride["average_speed"] if "average_speed" in ride else None, max=ride["max_speed"] if "max_speed" in ride else None)
@@ -213,15 +275,19 @@ class StravaService(ServiceBase):
                 if "calories" in ride:
                     activity.Stats.Energy = ActivityStatistic(ActivityStatisticUnit.Kilocalories, value=ride["calories"])
                 activity.Name = ride["name"]
-                activity.Private = ride["private"]
+                activity.Private = ride.get("private", ride.get("visibility") == "only_me")
                 activity.Stationary = ride["manual"]
                 activity.GPS = ("start_latlng" in ride) and (ride["start_latlng"] is not None)
                 activity.AdjustTZ()
-                activity.CalculateUID()
+                if LOCAL_ARCHIVE_ROOT:
+                    activity.UID = "strava-{}".format(ride["id"])
+                else:
+                    activity.CalculateUID()
                 activities.append(activity)
 
-            if not exhaustive or not earliestDate:
+            if not exhaustive or (not LOCAL_ARCHIVE_ROOT and not earliestDate):
                 break
+            page += 1
 
         return activities, exclusions
 
@@ -245,7 +311,35 @@ class StravaService(ServiceBase):
             "hub.challenge": req.GET["hub.challenge"]
         }))
 
+    def _downloadArchiveActivity(self, svcRecord, activity):
+        data = dict(activity.ServiceData)
+        url = "https://www.strava.com/api/v3/activities/{}".format(data["ActivityID"])
+        response = self._requestWithAuth(
+            lambda session: session.get(url, timeout=30), svcRecord)
+        response.raise_for_status()
+        data["Detail"] = response.json()
+        if not isinstance(data["Detail"], dict) or data["Detail"].get("id") != data["ActivityID"]:
+            raise APIException("Invalid Strava activity detail")
+        if not data["Manual"]:
+            params = {
+                "keys": "time,altitude,heartrate,cadence,watts,temp,moving,latlng,distance,velocity_smooth,grade_smooth",
+                "key_by_type": "true",
+            }
+            response = self._requestWithAuth(
+                lambda session: session.get(url + "/streams", params=params, timeout=30), svcRecord)
+            if response.status_code != 404:
+                response.raise_for_status()
+                data["Streams"] = response.json()
+                if not isinstance(data["Streams"], dict):
+                    raise APIException("Invalid Strava activity streams")
+        activity.ServiceData = data
+        activity.Laps = [Lap(startTime=activity.StartTime, endTime=activity.EndTime,
+                             stats=activity.Stats)]
+        return activity
+
     def DownloadActivity(self, svcRecord, activity):
+        if LOCAL_ARCHIVE_ROOT:
+            return self._downloadArchiveActivity(svcRecord, activity)
         if activity.ServiceData["Manual"]:  # I should really add a param to DownloadActivity for this value as opposed to constantly doing this
             # We've got as much information as we're going to get - we need to copy it into a Lap though.
             activity.Laps = [Lap(startTime=activity.StartTime, endTime=activity.EndTime, stats=activity.Stats)]

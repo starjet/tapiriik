@@ -276,4 +276,8 @@ RABBITMQ_USER_QUEUE_STATS_URL = "http://guest:guest@localhost:15672/api/queues/%
 
 GARMIN_CONNECT_USER_WATCH_ACCOUNTS = {}
 
+LOCAL_ARCHIVE_ROOT = None
+LOCAL_ARCHIVE_STRAVA_ATHLETE_ID = None
+LOCAL_ARCHIVE_SYNC_MINUTES = 60
+
 from .local_settings import *

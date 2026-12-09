@@ -20,7 +20,7 @@
 		</form>
 		{% endif %}
 		{% if user.ConnectedServices|length > 1 %}
-			{% infotip connectedWillSync %}Connected services will be synchronized {% if user|has_active_payment %}automatically{% else %}when you click Synchronize now{% endif %}{% endinfotip %}
+			{% infotip connectedWillSync %}Connected services will be synchronized {% if config.local_archive or user|has_active_payment %}automatically{% else %}when you click Synchronize now{% endif %}{% endinfotip %}
 		{% else %}
 			{% infotip connectOneMore %}Connect a second service to synchronize your activities to &amp; from{% endinfotip %}
 		{% endif %}
@@ -51,8 +51,7 @@
 			<a href="{% url 'activities_dashboard' %}" style="color:#aaa; font-size:80%;">Some activities could not be synchronized.</a><br/>
 		{% endif %}
 
-		{% if user|has_active_payment %}
-		{% else %}
+		{% if not config.local_archive and not user|has_active_payment %}
 			{% include "payment.html" %}
 		{% endif %}
 

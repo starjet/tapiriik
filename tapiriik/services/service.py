@@ -1,4 +1,5 @@
 from tapiriik.services import *
+from tapiriik.settings import LOCAL_ARCHIVE_ROOT
 from .service_record import ServiceRecord
 from tapiriik.database import db, cachedb
 from bson.objectid import ObjectId
@@ -25,6 +26,8 @@ class Service:
         raise ValueError
 
     def List():
+        if LOCAL_ARCHIVE_ROOT:
+            return Strava, LocalArchive
         private_svc_map = {svc.ID: svc for svc in PRIVATE_SERVICES}
         svc_list = (
             private_svc_map.get("garminconnect2"),

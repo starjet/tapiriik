@@ -2,6 +2,8 @@ from tapiriik.database import db, cachedb, redis
 from tapiriik.messagequeue import mq
 from tapiriik.services import Service, ServiceRecord, APIExcludeActivity, ServiceException, ServiceExceptionScope, ServiceWarning, UserException, UserExceptionType
 from tapiriik.settings import USER_SYNC_LOGS, DISABLED_SERVICES, WITHDRAWN_SERVICES
+from tapiriik.settings import LOCAL_ARCHIVE_ROOT, LOCAL_ARCHIVE_SYNC_MINUTES
+from tapiriik.services.Strava.quota import StravaQuotaDeferred
 from .activity_record import ActivityRecord, ActivityServicePrescence
 from datetime import datetime, timedelta
 import sys
@@ -160,7 +162,7 @@ class Sync:
         #   In these cases, the block will protect that service from being improperly manipulated (though tbqh I can't come up with a situation where this would happen, it's more of a performance thing).
         #   And, when the block is cleared, NextSyncIsExhaustive is set.
 
-        exhaustive = "NextSyncIsExhaustive" in user and user["NextSyncIsExhaustive"] is True
+        exhaustive = bool(LOCAL_ARCHIVE_ROOT) or user.get("NextSyncIsExhaustive") is True
         if  ("ForcingExhaustiveSyncErrorCount" not in user and "NonblockingSyncErrorCount" in user and user["NonblockingSyncErrorCount"] > 0) or \
             ("ForcingExhaustiveSyncErrorCount" in user and user["ForcingExhaustiveSyncErrorCount"] > 0):
             exhaustive = True
@@ -171,7 +173,9 @@ class Sync:
                 result = Sync.PerformUserSync(user, exhaustive, heartbeat_callback=heartbeat_callback)
         finally:
             nextSync = None
-            if User.HasActivePayment(user):
+            if LOCAL_ARCHIVE_ROOT and User.IsServiceConnected(user, "localarchive") and User.IsServiceConnected(user, "strava"):
+                nextSync = datetime.utcnow() + timedelta(minutes=LOCAL_ARCHIVE_SYNC_MINUTES)
+            elif User.HasActivePayment(user):
                 if User.GetConfiguration(user)["suppress_auto_sync"]:
                     logger.info("Not scheduling auto sync for paid user")
                 else:
@@ -412,6 +416,14 @@ class SynchronizationTask:
             if conn._id in activity.ServiceDataCollection:
                 # The activity record is updated earlier for these, blegh.
                 continue
+            elif conn.Service.ID == "localarchive":
+                source = next((src for src in self._serviceConnections
+                               if src.Service.ID == "strava" and src._id in activity.ServiceDataCollection), None)
+                if source:
+                    if conn.Service.HasActivity(conn, activity, source):
+                        activity.Record.MarkAsPresentOn(conn)
+                    else:
+                        recipientServices.append(conn)
             elif hasattr(conn, "SynchronizedActivities") and len([x for x in activity.UIDs if x in conn.SynchronizedActivities]):
                 continue
             elif activity.Type not in conn.Service.SupportedActivities:
@@ -455,6 +467,10 @@ class SynchronizationTask:
                 del act.ServiceData
             else:
                 act.ServiceDataCollection[conn._id] = None
+            if LOCAL_ARCHIVE_ROOT:
+                if not no_add:
+                    bisect.insort_left(self._activities, act)
+                continue
             if act.TZ and not hasattr(act.TZ, "localize"):
                 raise ValueError("Got activity with TZ type " + str(type(act.TZ)) + " instead of a pytz timezone")
             # Used to ensureTZ() right here - doubt it's needed any more?
@@ -668,6 +684,8 @@ class SynchronizationTask:
                 svcActivities, svcExclusions = svc.DownloadActivityList(conn, exhaustive)
             else:
                 svcActivities, svcExclusions = svc.DownloadActivityList(conn, min((x.StartTime.replace(tzinfo=None) for x in self._activities)))
+        except StravaQuotaDeferred:
+            raise
         except (ServiceException, ServiceWarning) as e:
             # Special-case rate limiting errors thrown during listing
             # Otherwise, things will melt down when the limit is reached
@@ -742,7 +760,7 @@ class SynchronizationTask:
             connWithExistingActivity = [x for x in self._serviceConnections if x._id == connWithExistingActivityId][0]
             activity.Record.MarkAsPresentOn(connWithExistingActivity)
         for conn in self._serviceConnections:
-            if hasattr(conn, "SynchronizedActivities") and len([x for x in activity.UIDs if x in conn.SynchronizedActivities]):
+            if conn.Service.ID != "localarchive" and hasattr(conn, "SynchronizedActivities") and len([x for x in activity.UIDs if x in conn.SynchronizedActivities]):
                 activity.Record.MarkAsPresentOn(conn)
 
     def _syncActivityRedisKey(user):
@@ -794,6 +812,8 @@ class SynchronizationTask:
             workingCopy.ServiceData = workingCopy.ServiceDataCollection[dlSvcRecord._id] if dlSvcRecord._id in workingCopy.ServiceDataCollection else None
             try:
                 workingCopy = dlSvc.DownloadActivity(dlSvcRecord, workingCopy)
+            except StravaQuotaDeferred:
+                raise
             except (ServiceException, ServiceWarning) as e:
                 if not _isWarning(e):
                     # Persist the exception if we just exceeded the failure count
@@ -836,7 +856,8 @@ class SynchronizationTask:
                 activity.Record.MarkAsNotPresentOtherwise(UserException(UserExceptionType.Private))
                 continue
             try:
-                workingCopy.CheckSanity()
+                if not LOCAL_ARCHIVE_ROOT:
+                    workingCopy.CheckSanity()
             except:
                 logger.info("\t\t...failed sanity check")
                 self._accumulateExclusions(dlSvcRecord, APIExcludeActivity("Sanity check failed " + _formatExc(), activity=workingCopy, user_exception=UserException(UserExceptionType.SanityError)))
@@ -1091,6 +1112,8 @@ class SynchronizationTask:
 
                         try:
                             full_activity.EnsureTZ()
+                            if LOCAL_ARCHIVE_ROOT:
+                                full_activity.UID = activity.UID
                         except Exception as e:
                             logger.error("\tCould not determine TZ %s" % e)
                             self._accumulateExclusions(full_activity.SourceConnection, APIExcludeActivity("Could not determine TZ", activity=full_activity, permanent=False))
@@ -1156,6 +1179,11 @@ class SynchronizationTask:
                     finally:
                         del activity
 
+            except StravaQuotaDeferred as deferred:
+                logger.info("%s", deferred)
+                sync_result.ForceNextSync = deferred.retry_at
+                sync_result.ForceExhaustive = True
+                exhaustive = False  # Keep records for items not reached in this pass.
             except SynchronizationCompleteException:
                 # This gets thrown when there is obviously nothing left to do - but we still need to clean things up.
                 logger.info("SynchronizationCompleteException thrown")

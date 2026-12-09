@@ -10,7 +10,7 @@ WEB_ROOT = "http://localhost:8000"
 USER_SYNC_LOGS = "./"
 
 # How many total sync workers are expected to be running
-TOTAL_SYNC_WORKERS = #
+TOTAL_SYNC_WORKERS = 1
 
 # These settings are used to communicate with each respective service
 # Register your installation with each service to get these values
@@ -68,3 +68,9 @@ TRAININGPEAKS_CLIENT_SECRET = "####"
 TRAININGPEAKS_CLIENT_SCOPE = "cats:cuddle dogs:throw-frisbee"
 TRAININGPEAKS_API_BASE_URL = "https://api.trainingpeaks.com"
 TRAININGPEAKS_OAUTH_BASE_URL = "https://oauth.trainingpeaks.com"
+
+
+# Optional single-athlete Strava archive. See LOCAL_ARCHIVE.md.
+# LOCAL_ARCHIVE_ROOT = "/absolute/path/to/archive"
+# LOCAL_ARCHIVE_STRAVA_ATHLETE_ID = 12345678
+# LOCAL_ARCHIVE_SYNC_MINUTES = 60

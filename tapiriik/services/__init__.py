@@ -45,5 +45,8 @@ try:
 except ImportError:
     pass
 
+from .local_archive import LocalArchiveService
+LocalArchive = LocalArchiveService()
+
 from .service import *
 from .service_record import *

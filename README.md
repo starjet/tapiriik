@@ -16,3 +16,6 @@ Visit [tapiriik.com](https://tapiriik.com) - everything's already set up for you
 
 ## Licensing
 tapiriik is an Apache 2.0 Licensed open-source project. If you'd like to use the tapiriik name or logo, please drop me a line.
+
+For a single-athlete, native Strava backup on the same host, see
+[Local Archive setup](LOCAL_ARCHIVE.md).
