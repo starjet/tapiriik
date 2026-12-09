@@ -23,6 +23,10 @@ while True:
                     "SynchronizationHostRestriction": True
                 }
             ))
+    if not users:
+        time.sleep(1)
+        continue
+
     scheduled_ids = [x["_id"] for x in users]
     print("Found %d users at %s" % (len(scheduled_ids), datetime.utcnow()))
     db.users.update({"_id": {"$in": scheduled_ids}}, {"$set": {"QueuedAt": queueing_at, "QueuedGeneration": generation}, "$unset": {"NextSynchronization": True}}, multi=True)

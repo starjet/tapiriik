@@ -55,6 +55,8 @@ class Service:
         return tuple(x for x in svc_list if x is not None)
 
     def PreferredDownloadPriorityList():
+        if LOCAL_ARCHIVE_ROOT:
+            return [Strava]
         # Ideally, we'd make an informed decision based on whatever features the activity had
         # ...but that would require either a) downloading it from evry service or b) storing a lot more activity metadata
         # So, I think this will do for now

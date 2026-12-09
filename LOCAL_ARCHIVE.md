@@ -5,43 +5,61 @@ write-only Local Archive destination after Strava authorization. Setting
 `LOCAL_ARCHIVE_ROOT` enables this mode and exposes only those two services.
 Use a fresh MongoDB state directory for this installation.
 
-## Native setup on Linux
+## Native setup on Debian 13 ARM64
 
-Run the processes as your own user. The [upstream native setup guide] lists
-MongoDB 2.6–5.0, Redis, RabbitMQ and Python. This checkout has legacy Django,
-PyMongo and pipeline dependencies. Python 3.12 and 3.13 are outside Django 1.8's
-supported range. Use a verified native legacy runtime with compatible releases
-of the dependencies or port the application to a supported stack before exposing
-it to other users. Keep the legacy application on loopback.
+This profile was tested with CPython 3.9.25, MongoDB 7.0.16, Redis 8.0.2
+and RabbitMQ 4.0.5 on Erlang 27. All files live under the checkout and all
+services run as your user. The [upstream native setup guide] describes an
+older dependency set. Use the tested [archive requirements](requirements-local-archive.txt)
+here. This profile still uses legacy Django and Python, so keep the web
+server on loopback.
 
-Install a compatible Python with pip, MongoDB, Redis, and RabbitMQ with compatible
-Erlang using native, architecture-matched binaries in a user-owned directory.
-Put the appropriate `bin` and RabbitMQ `sbin` directories on `PATH`. Where a
-binary distribution is unavailable, use a user-owned build prefix and the
-vendor's build instructions. This checkout's unpinned requirements predate
-current package releases. If the resolver selects incompatible releases, use
-a lock from a working native installation of this revision. The dependency set
-has not been resolved or verified on this host.
+### Install on a fresh checkout
 
-Run from the checkout root:
+Run from the checkout root. This VM already has these dependencies installed.
 
 ```sh
 umask 077
-python3.5 -m venv .venv
-. .venv/bin/activate
-python -m pip install -r requirements.txt
-install -d -m 700 .local-run .local-run/archive .local-run/logs \
-  .local-run/mongo .local-run/redis .local-run/rabbitmq
+run="$PWD/.local-run"
+mkdir -p "$run"/bin "$run"/native "$run"/debs
+wget -qO "$run/install-uv.sh" https://astral.sh/uv/install.sh
+UV_UNMANAGED_INSTALL="$run/bin" sh "$run/install-uv.sh"
+export UV_PYTHON_INSTALL_DIR="$run/python" UV_CACHE_DIR="$run/uv-cache"
+"$run/bin/uv" python install 3.9.25
+"$run/bin/uv" venv --python 3.9.25 .venv
+"$run/bin/uv" pip sync --python .venv/bin/python requirements-local-archive.txt
+
+(
+  cd "$run/debs" || exit
+  apt-get download redis-server redis-tools liblzf1 socat \
+    erlang-base erlang-asn1 erlang-crypto erlang-eldap erlang-ftp \
+    erlang-inets erlang-mnesia erlang-os-mon erlang-parsetools \
+    erlang-public-key erlang-runtime-tools erlang-snmp erlang-ssl \
+    erlang-syntax-tools erlang-tftp erlang-tools erlang-xmerl &&
+  for package in *.deb; do dpkg-deb -x "$package" "$run/native" || exit; done
+)
+
+wget -O "$run/mongodb.tgz" \
+  https://fastdl.mongodb.org/linux/mongodb-linux-aarch64-ubuntu2204-7.0.16.tgz
+tar -xzf "$run/mongodb.tgz" -C "$run/native"
+wget -O "$run/rabbitmq.tar.xz" \
+  https://github.com/rabbitmq/rabbitmq-server/releases/download/v4.0.5/rabbitmq-server-generic-unix-4.0.5.tar.xz
+tar -xJf "$run/rabbitmq.tar.xz" -C "$run/native"
 ```
 
-If `tapiriik/local_settings.py` is missing, copy
-`tapiriik/local_settings.py.example`, restrict it to mode 600, and append
-`python credentialstore_keygen.py` output to it once. Set a unique, random
-`SECRET_KEY` there. This workspace already has an ignored settings file,
-generated keys, and the private directories. Its Strava fields still need
-your values. Keep the settings file and MongoDB data private.
+The binary downloads and launcher above target Debian ARM64. For another
+platform, use matching native binaries and adapt the binary paths in
+`scripts/local-archive`.
 
-Use these local settings, preserving generated secrets and keys:
+### Configure and start
+
+On a fresh checkout, copy `tapiriik/local_settings.py.example` to
+`tapiriik/local_settings.py`, restrict it to mode 600, and append
+`.venv/bin/python credentialstore_keygen.py` output once. Set a unique, random
+`SECRET_KEY`. This workspace already has the ignored settings file and
+generated keys. Its Strava fields still need your values.
+
+Use these local settings, preserving generated keys:
 
 ```python
 from pathlib import Path
@@ -54,45 +72,47 @@ TOTAL_SYNC_WORKERS = 1
 WEB_ROOT = "http://localhost:8000"
 ALLOWED_HOSTS = ["localhost"]
 USER_SYNC_LOGS = str(LOCAL_RUN / "logs") + "/"
+STATIC_ROOT = str(LOCAL_RUN / "static")
 MONGO_CLIENT_OPTIONS = {"serverSelectionTimeoutMS": 3000}
-PIPELINE_CSS_COMPRESSOR = None
-PIPELINE_JS_COMPRESSOR = None
 ```
 
-Start each of these in its own terminal or user service from the checkout:
+Start each command in a separate terminal, or supervise the same commands
+with user-level services:
 
 ```sh
-mongod --bind_ip 127.0.0.1 --port 27017 --dbpath "$PWD/.local-run/mongo"
-redis-server --bind 127.0.0.1 --port 6379 --dir "$PWD/.local-run/redis" --appendonly yes
-RABBITMQ_NODE_IP_ADDRESS=127.0.0.1 RABBITMQ_NODENAME=tapiriik@localhost \
-  RABBITMQ_MNESIA_BASE="$PWD/.local-run/rabbitmq" \
-  RABBITMQ_LOG_BASE="$PWD/.local-run/logs" rabbitmq-server
+scripts/local-archive mongo
+scripts/local-archive redis
+scripts/local-archive rabbit
 ```
 
-Use a user-owned Erlang cookie or RabbitMQ's normal per-user cookie. The default
-settings use MongoDB on 27017, Redis on 6379 and AMQP on 5672. Check each
-dependency's startup output. Then activate the same virtual environment in
-each app terminal:
+Once those services are ready, start the application:
 
 ```sh
-python manage.py check
-python manage.py runserver localhost:8000 --noreload
+scripts/local-archive web
+scripts/local-archive scheduler
+scripts/local-archive worker
 ```
 
-```sh
-python sync_scheduler.py
-```
-
-```sh
-# Upstream exits cleanly after processing one user's sync. Relaunch on success.
-while python sync_worker.py; do sleep 1; done
-```
-
+Open `http://localhost:8000/`. The MongoDB, Redis and AMQP listeners use
+loopback ports 27017, 6379 and 5672. The launcher keeps data and broker configuration under `.local-run`. Stop
+foreground processes with Ctrl+C.
 Keep the scheduler and worker active for delayed retries and periodic runs.
-Use these same commands in user-level process supervision for an unattended
-installation. If the VM is remote, forward port 8000 from your workstation
-(`ssh -L 8000:localhost:8000 YOUR_VM`) and open `http://localhost:8000/` there.
-This preserves the OAuth redirect hostname.
+If the VM is remote, run `ssh -L 8000:localhost:8000 YOUR_VM` from your
+workstation and open the same URL there.
+
+This VM currently runs all six components as transient systemd user units.
+They do not install startup units for the next reboot. Inspect them with
+`systemctl --user status 'tapiriik-archive-*'` and view a unit's output with
+`journalctl --user -u tapiriik-archive-web.service`. To launch them again
+from this checkout, use the following command once per component, starting
+`mongo`, `redis`, and `rabbit` first and waiting for their listeners before
+starting `web`, `scheduler`, and `worker`:
+
+```sh
+component=web
+systemd-run --user --unit="tapiriik-archive-$component" \
+  --working-directory="$PWD" "$PWD/scripts/local-archive" "$component"
+```
 
 ## Strava API and first sync
 
@@ -111,7 +131,9 @@ This preserves the OAuth redirect hostname.
 4. Review your app's read and overall limits and the [Strava API Agreement]
    before starting historical sync. Use Strava's [account export] to retain
    original device files and the account archive.
-5. Restart web, scheduler and worker. Open the local dashboard, select
+5. Restart web, scheduler and worker. For the active user units, run
+   `systemctl --user restart tapiriik-archive-{web,scheduler,worker}.service`
+   in Bash. Open the local dashboard, select
    **Connect with Strava** and authorize activity access. The app requests
    `read` and `activity:read_all` for this mode. Local Archive should appear
    automatically, including when you connect again after removing the
@@ -147,20 +169,27 @@ when daily headroom is unknown. Files already written are reused. The cooldown
 branch does not spend an individual workout's retry attempts. There is no
 webhook setup for the loopback installation.
 
-## Verification on this VM
+## Verification
 
-- The file and quota tests ran with system Python via
-  `python3 -m unittest discover -s tests -v`. They exercise atomic publication,
-  duplicates, failed writes, ID validation and simulated limit responses.
-- The native serving attempt, `python3 manage.py runserver localhost:8000
-  --noreload`, stopped at missing Django. System Python is 3.13 with no pip or
-  ensurepip, and the available bundled Python 3.12 could not install the
-  requirements. Package index DNS resolution failed. The required local
-  MongoDB, Redis, and RabbitMQ executables were absent from PATH.
-- No process was killed for memory pressure during testing. The host reports
-  about 2 GiB RAM. Peak memory for the native services and a real backfill
-  remains unmeasured. Use one worker as configured.
-- The web UI, live Strava OAuth, and scheduler-to-worker flow remain unverified.
+With MongoDB and Redis running:
+
+```sh
+.venv/bin/python manage.py check
+.venv/bin/python -m unittest discover -s tests -v
+.venv/bin/python -m tests.smoke_local_archive
+```
+
+Chromium loaded the local dashboard and its CSS and JavaScript returned HTTP 200.
+The smoke test uses temporary MongoDB databases, an isolated Redis quota
+key and temporary archive files. It exercises the dashboard, OAuth callback
+with mocked tokens, worker retry after a mocked 429, private and manual
+activities, and repeated sync deduplication. The scheduler and worker were
+also verified with a synthetic job through RabbitMQ. Live Strava OAuth and
+the real backfill still require your credentials.
+
+The roughly 2 GiB VM ran the stack with one worker. MongoDB's WiredTiger
+cache is capped at 256 MiB and RabbitMQ uses two Erlang schedulers and a
+384 MiB memory alarm threshold. A real backfill's peak memory remains unmeasured.
 
 [upstream native setup guide]: https://github.com/cpfair/tapiriik/wiki/Running-tapiriik-locally-without-Vagrant
 [My API Application]: https://www.strava.com/settings/api

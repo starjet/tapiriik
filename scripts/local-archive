@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# Start one component of the native Local Archive setup documented in LOCAL_ARCHIVE.md.
+set -euo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+run="$PWD/.local-run"
+native="$run/native"
+umask 077
+mkdir -p "$run"/{bin,logs,mongo,rabbitmq,redis,static}
+
+case "${1:-}" in
+    mongo)
+        exec "$native/mongodb-linux-aarch64-ubuntu2204-7.0.16/bin/mongod" \
+            --bind_ip 127.0.0.1 --dbpath "$run/mongo" --wiredTigerCacheSizeGB 0.25
+        ;;
+    redis)
+        export LD_LIBRARY_PATH="$native/usr/lib/aarch64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+        exec "$native/usr/bin/redis-server" --bind 127.0.0.1 --port 6379 \
+            --dir "$run/redis" --appendonly yes
+        ;;
+    rabbit)
+        # Debian's extracted erl launcher hardcodes /usr/lib/erlang.
+        # Use the extracted runtime directly and keep EPMD on loopback.
+        erlang="$native/usr/lib/erlang"
+        runtimes=("$erlang"/erts-*/bin)
+        if [[ ${#runtimes[@]} != 1 || ! -x "${runtimes[0]}/erlexec" ]]; then
+            echo "Expected one extracted Erlang runtime under $erlang" >&2
+            exit 1
+        fi
+        cat > "$run/bin/erl" <<'EOF'
+#!/bin/sh
+ROOTDIR=$(CDPATH= cd -- "$(dirname -- "$0")/../native/usr/lib/erlang" && pwd)
+set -- "$ROOTDIR"/erts-*/bin/erlexec "$@"
+export ROOTDIR BINDIR="${1%/*}" EMU=beam PROGNAME=erl
+exec "$@"
+EOF
+        chmod 700 "$run/bin/erl"
+        export PATH="$run/bin:$native/usr/bin:$PATH"
+        export ERL_EPMD_ADDRESS=127.0.0.1
+        "${runtimes[0]}/epmd" -daemon
+        if [[ ! -e "$run/rabbitmq/rabbitmq.conf" ]]; then
+            printf '%s\n' 'vm_memory_high_watermark.absolute = 384MiB' \
+                'disk_free_limit.absolute = 100MB' > "$run/rabbitmq/rabbitmq.conf"
+        fi
+        export RABBITMQ_CONFIG_FILE="$run/rabbitmq/rabbitmq"
+        export RABBITMQ_NODE_IP_ADDRESS=127.0.0.1 RABBITMQ_NODENAME=tapiriik@localhost
+        export RABBITMQ_MNESIA_BASE="$run/rabbitmq" RABBITMQ_LOG_BASE="$run/logs"
+        export RABBITMQ_PID_FILE="$run/rabbitmq/server.pid"
+        export ERL_CRASH_DUMP="$run/logs/erl_crash.dump"
+        export ERL_FLAGS="+S 2:2 -kernel inet_dist_use_interface {127,0,0,1}"
+        exec "$native/rabbitmq_server-4.0.5/sbin/rabbitmq-server"
+        ;;
+    web)
+        exec .venv/bin/python manage.py runserver localhost:8000 --noreload
+        ;;
+    scheduler)
+        exec .venv/bin/python -u sync_scheduler.py
+        ;;
+    worker)
+        # The upstream worker exits successfully after consuming one message.
+        while .venv/bin/python -u sync_worker.py; do sleep 1; done
+        exit 1
+        ;;
+    *)
+        echo "Usage: $0 {mongo|redis|rabbit|web|scheduler|worker}" >&2
+        exit 2
+        ;;
+esac

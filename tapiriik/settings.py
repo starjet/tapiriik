@@ -103,6 +103,13 @@ PIPELINE_CSS = {
 
 PIPELINE_DISABLE_WRAPPER = True
 
+# Pipeline 1.6 consumes this dictionary. Keep the old package definitions for 1.5.
+PIPELINE = {
+    'JAVASCRIPT': PIPELINE_JS,
+    'STYLESHEETS': PIPELINE_CSS,
+    'DISABLE_WRAPPER': PIPELINE_DISABLE_WRAPPER,
+}
+
 # Make this unique, and don't share it with anybody.
 # and yes, this is overriden in local_settings.py
 SECRET_KEY = 'vag26gs^t+_y0msoemqo%_5gb*th(i!v$l6##bq9tu2ggcsn13'
