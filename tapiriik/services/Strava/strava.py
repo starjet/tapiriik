@@ -232,64 +232,68 @@ class StravaService(ServiceBase):
                     if ride["id"] in seen:
                         continue
                     seen.add(ride["id"])
-                activity = UploadedActivity()
-                timezone = re.sub(r"^\([^\)]+\)\s*", "", ride["timezone"] or "UTC")
-                try:
-                    activity.TZ = pytz.timezone(timezone)
-                except pytz.UnknownTimeZoneError:
-                    if not LOCAL_ARCHIVE_ROOT:
-                        raise
-                    activity.TZ = pytz.utc
-                activity.StartTime = pytz.utc.localize(datetime.strptime(ride["start_date"], "%Y-%m-%dT%H:%M:%SZ"))
-                logger.debug("\tActivity s/t %s: %s" % (activity.StartTime, ride["name"]))
-                if not earliestDate or activity.StartTime < earliestDate:
-                    earliestDate = activity.StartTime
-                    before = calendar.timegm(activity.StartTime.astimezone(pytz.utc).timetuple())
-
-                activity.EndTime = activity.StartTime + timedelta(0, ride["elapsed_time"])
-                activity.ServiceData = {"ActivityID": ride["id"], "Manual": ride["manual"]}
-                if LOCAL_ARCHIVE_ROOT:
-                    activity.ServiceData["Summary"] = ride
+                start_time = pytz.utc.localize(datetime.strptime(ride["start_date"], "%Y-%m-%dT%H:%M:%SZ"))
+                logger.debug("\tActivity s/t %s: %s" % (start_time, ride["name"]))
+                if not earliestDate or start_time < earliestDate:
+                    earliestDate = start_time
+                    before = calendar.timegm(start_time.utctimetuple())
 
                 if not LOCAL_ARCHIVE_ROOT and ride["type"] not in self._reverseActivityTypeMappings:
                     exclusions.append(APIExcludeActivity("Unsupported activity type %s" % ride["type"], activity_id=ride["id"], user_exception=UserException(UserExceptionType.Other)))
                     logger.debug("\t\tUnknown activity")
                     continue
 
-                activity.Type = self._reverseActivityTypeMappings.get(ride["type"], ActivityType.Other)
-                activity.Stats.Distance = ActivityStatistic(ActivityStatisticUnit.Meters, value=ride["distance"])
-                if "max_speed" in ride or "average_speed" in ride:
-                    activity.Stats.Speed = ActivityStatistic(ActivityStatisticUnit.MetersPerSecond, avg=ride["average_speed"] if "average_speed" in ride else None, max=ride["max_speed"] if "max_speed" in ride else None)
-                activity.Stats.MovingTime = ActivityStatistic(ActivityStatisticUnit.Seconds, value=ride["moving_time"] if "moving_time" in ride and ride["moving_time"] > 0 else None)  # They don't let you manually enter this, and I think it returns 0 for those activities.
-                # Strava doesn't handle "timer time" to the best of my knowledge - although they say they do look at the FIT total_timer_time field, so...?
-                if "average_watts" in ride:
-                    activity.Stats.Power = ActivityStatistic(ActivityStatisticUnit.Watts, avg=ride["average_watts"])
-                if "average_heartrate" in ride:
-                    activity.Stats.HR.update(ActivityStatistic(ActivityStatisticUnit.BeatsPerMinute, avg=ride["average_heartrate"]))
-                if "max_heartrate" in ride:
-                    activity.Stats.HR.update(ActivityStatistic(ActivityStatisticUnit.BeatsPerMinute, max=ride["max_heartrate"]))
-                if "average_cadence" in ride:
-                    activity.Stats.Cadence.update(ActivityStatistic(ActivityStatisticUnit.RevolutionsPerMinute, avg=ride["average_cadence"]))
-                if "average_temp" in ride:
-                    activity.Stats.Temperature.update(ActivityStatistic(ActivityStatisticUnit.DegreesCelcius, avg=ride["average_temp"]))
-                if "calories" in ride:
-                    activity.Stats.Energy = ActivityStatistic(ActivityStatisticUnit.Kilocalories, value=ride["calories"])
-                activity.Name = ride["name"]
-                activity.Private = ride.get("private", ride.get("visibility") == "only_me")
-                activity.Stationary = ride["manual"]
-                activity.GPS = ("start_latlng" in ride) and (ride["start_latlng"] is not None)
-                activity.AdjustTZ()
-                if LOCAL_ARCHIVE_ROOT:
-                    activity.UID = "strava-{}".format(ride["id"])
-                else:
-                    activity.CalculateUID()
-                activities.append(activity)
+                activities.append(self.ActivityFromSummary(ride, start_time))
 
             if not exhaustive or (not LOCAL_ARCHIVE_ROOT and not earliestDate):
                 break
             page += 1
 
         return activities, exclusions
+
+    def ActivityFromSummary(self, ride, start_time=None):
+        activity = UploadedActivity()
+        timezone = re.sub(r"^\([^\)]+\)\s*", "", ride["timezone"] or "UTC")
+        try:
+            activity.TZ = pytz.timezone(timezone)
+        except pytz.UnknownTimeZoneError:
+            if not LOCAL_ARCHIVE_ROOT:
+                raise
+            activity.TZ = pytz.utc
+        activity.StartTime = start_time or pytz.utc.localize(datetime.strptime(ride["start_date"], "%Y-%m-%dT%H:%M:%SZ"))
+        activity.EndTime = activity.StartTime + timedelta(0, ride["elapsed_time"])
+        activity.ServiceData = {"ActivityID": ride["id"], "Manual": ride["manual"]}
+        if LOCAL_ARCHIVE_ROOT:
+            activity.ServiceData["Summary"] = ride
+
+        activity.Type = self._reverseActivityTypeMappings.get(ride["type"], ActivityType.Other)
+        activity.Stats.Distance = ActivityStatistic(ActivityStatisticUnit.Meters, value=ride["distance"])
+        if "max_speed" in ride or "average_speed" in ride:
+            activity.Stats.Speed = ActivityStatistic(ActivityStatisticUnit.MetersPerSecond, avg=ride["average_speed"] if "average_speed" in ride else None, max=ride["max_speed"] if "max_speed" in ride else None)
+        activity.Stats.MovingTime = ActivityStatistic(ActivityStatisticUnit.Seconds, value=ride["moving_time"] if "moving_time" in ride and ride["moving_time"] > 0 else None)  # They don't let you manually enter this, and I think it returns 0 for those activities.
+        # Strava doesn't handle "timer time" to the best of my knowledge - although they say they do look at the FIT total_timer_time field, so...?
+        if "average_watts" in ride:
+            activity.Stats.Power = ActivityStatistic(ActivityStatisticUnit.Watts, avg=ride["average_watts"])
+        if "average_heartrate" in ride:
+            activity.Stats.HR.update(ActivityStatistic(ActivityStatisticUnit.BeatsPerMinute, avg=ride["average_heartrate"]))
+        if "max_heartrate" in ride:
+            activity.Stats.HR.update(ActivityStatistic(ActivityStatisticUnit.BeatsPerMinute, max=ride["max_heartrate"]))
+        if "average_cadence" in ride:
+            activity.Stats.Cadence.update(ActivityStatistic(ActivityStatisticUnit.RevolutionsPerMinute, avg=ride["average_cadence"]))
+        if "average_temp" in ride:
+            activity.Stats.Temperature.update(ActivityStatistic(ActivityStatisticUnit.DegreesCelcius, avg=ride["average_temp"]))
+        if "calories" in ride:
+            activity.Stats.Energy = ActivityStatistic(ActivityStatisticUnit.Kilocalories, value=ride["calories"])
+        activity.Name = ride["name"]
+        activity.Private = ride.get("private", ride.get("visibility") == "only_me")
+        activity.Stationary = ride["manual"]
+        activity.GPS = ("start_latlng" in ride) and (ride["start_latlng"] is not None)
+        activity.AdjustTZ()
+        if LOCAL_ARCHIVE_ROOT:
+            activity.UID = "strava-{}".format(ride["id"])
+        else:
+            activity.CalculateUID()
+        return activity
 
     def SubscribeToPartialSyncTrigger(self, serviceRecord):
         # There is no per-user webhook subscription with Strava.
@@ -313,6 +317,11 @@ class StravaService(ServiceBase):
 
     def _downloadArchiveActivity(self, svcRecord, activity):
         data = dict(activity.ServiceData)
+        from tapiriik.services.local_archive import LocalArchiveService
+
+        if LocalArchiveService().ReadSnapshot(svcRecord.ExternalID, data["ActivityID"]) is not None:
+            # A JSON-only archive already has everything the FIT writer needs.
+            return activity
         url = "https://www.strava.com/api/v3/activities/{}".format(data["ActivityID"])
         response = self._requestWithAuth(
             lambda session: session.get(url, timeout=30), svcRecord)
@@ -333,8 +342,6 @@ class StravaService(ServiceBase):
                 if not isinstance(data["Streams"], dict):
                     raise APIException("Invalid Strava activity streams")
         activity.ServiceData = data
-        activity.Laps = [Lap(startTime=activity.StartTime, endTime=activity.EndTime,
-                             stats=activity.Stats)]
         return activity
 
     def DownloadActivity(self, svcRecord, activity):

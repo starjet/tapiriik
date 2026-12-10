@@ -22,6 +22,37 @@ def response(status, payload, headers=None):
     return result
 
 
+def check_fit(paths):
+    # Optional independent FIT reader for verifying messages and both header and file CRCs.
+    try:
+        from fitdecode import CrcCheck, FitDataMessage, FitReader
+    except ImportError:
+        for path in paths:
+            assert path.read_bytes()[8:12] == b".FIT"
+        return
+
+    def values(path, name, fields):
+        with FitReader(path, check_crc=CrcCheck.RAISE) as reader:
+            return [[frame.get_value(field, fallback=None) for field in fields]
+                    for frame in reader if isinstance(frame, FitDataMessage) and frame.name == name]
+
+    gps, manual = paths
+    records = values(gps, "record", ["position_lat", "position_long", "heart_rate", "distance", "altitude"])
+    assert len(records) == 3 and records[0][2:] == [115, 0, 35]
+    assert abs(records[0][0] * 180 / 2**31 - 1) < 1e-6
+    assert records[1][1] == -2**31 and records[1][2:] == [116, 200, 40]
+    assert records[2] == [None, None, None, 400, None]
+    times = values(gps, "record", ["timestamp"])
+    assert [time[0].isoformat() for time in times] == [
+        "2026-01-01T01:00:00+00:00", "2026-01-01T01:01:00+00:00", "2026-01-01T01:02:00+00:00",
+    ]
+    assert values(gps, "session", ["sport", "total_elapsed_time", "total_timer_time", "total_distance"]) == [
+        ["running", 120, 120, 400],
+    ]
+    assert values(manual, "record", ["timestamp"]) == []
+    assert values(manual, "session", ["total_elapsed_time"]) == [[120]]
+
+
 def main():
     os.environ.setdefault("DJANGO_SETTINGS_MODULE", "tapiriik.settings")
     athlete = 7001
@@ -61,7 +92,11 @@ def main():
             if url.endswith("/athlete/activities"):
                 return response(200, activities if params["page"] == 1 else [])
             if url.endswith("/streams"):
-                return response(200, {"heartrate": {"data": [115, 116]}})
+                return response(200, {"time": {"data": [0, 60, 120]},
+                                      "latlng": {"data": [[1, 2], [1.1, 180], None]},
+                                      "altitude": {"data": [35, 40]},
+                                      "distance": {"data": [0, 200, 400]},
+                                      "heartrate": {"data": [115, 116]}})
             activity_id = int(url.rsplit("/", 1)[1])
             if blocked and activity_id == 8002:
                 return response(429, {}, {"Retry-After": "30"})
@@ -108,11 +143,20 @@ def main():
                 gps, manual = [json.loads(path.read_text()) for path in paths]
                 assert gps["streams"]["heartrate"]["data"] == [115, 116]
                 assert manual["summary"]["private"] and manual["streams"] is None
-                before = [path.stat().st_mtime_ns for path in paths]
+                fit_paths = [path.with_suffix(".fit") for path in paths]
+                check_fit(fit_paths)
+                before = [path.stat().st_mtime_ns for path in paths + fit_paths]
                 calls.clear()
                 Sync.PerformUserSync(database.db.users.find_one(), exhaustive=True)
                 assert len(calls) == 2 and all(url.endswith("/athlete/activities") for url in calls)
-                assert [path.stat().st_mtime_ns for path in paths] == before
+                assert [path.stat().st_mtime_ns for path in paths + fit_paths] == before
+                original_fit = fit_paths[0].read_bytes()
+                fit_paths[0].unlink()
+                calls.clear()
+                Sync.PerformUserSync(database.db.users.find_one(), exhaustive=True)
+                assert len(calls) == 2 and all(url.endswith("/athlete/activities") for url in calls)
+                assert fit_paths[0].read_bytes() == original_fit
+                assert paths[0].stat().st_mtime_ns == before[0]
             print("Dashboard, mocked OAuth, quota reschedule, private/manual archive and deduplication passed")
         finally:
             database.redis.delete(gate.key)

@@ -128,9 +128,12 @@ systemd-run --user --unit="tapiriik-archive-$component" \
    number from your Strava profile URL (`/athletes/<number>`). Leave
    `STRAVA_RATE_LIMITS = []` in local mode. The app exchanges the OAuth
    code for its own tokens.
-4. Review your app's read and overall limits and the [Strava API Agreement]
-   before starting historical sync. Use Strava's [account export] to retain
-   original device files and the account archive.
+4. Review your app's read and overall limits, the [Strava API Agreement]
+   and the [Strava API Policy] before starting historical sync. The policy
+   limits API data retention and third-party transfers. Confirm with Strava
+   that your intended use is permitted before keeping a long-term API archive.
+   Use Strava's [account export] for a durable copy of original device files
+   and account records.
 5. Restart web, scheduler and worker. For the active user units, run
    `systemctl --user restart tapiriik-archive-{web,scheduler,worker}.service`
    in Bash. Open the local dashboard, select
@@ -139,20 +142,34 @@ systemd-run --user --unit="tapiriik-archive-$component" \
    automatically, including when you connect again after removing the
    destination. The initial backfill is queued automatically.
 6. Check an archived GPS activity and a manual or private activity under
-   `.local-run/archive/<athlete-id>/<activity-id>.json`. Check timestamps and
-   file counts after a repeat run. The Strava configuration can opt out of
-   private syncing. Existing files remain on disk when you disconnect.
+   `.local-run/archive/<athlete-id>/`. Each activity has an
+   `<activity-id>.json` and an `<activity-id>.fit`. Check timestamps and file
+   counts after a repeat run. The Strava configuration can opt out of private
+   syncing. Files remain on disk when you disconnect.
 
 ## Format and retry behavior
 
-Each JSON file contains the Strava list summary, detailed activity response,
-and available time-series streams. Manual entries and activities for which
-Strava returns no streams have a null `streams` field. The original upload,
-photos and account-level export records are available through Strava’s account
-export. The adapter takes a write-once snapshot and leaves existing files and
-timestamps intact after edits. The file name uses Strava athlete and activity
-IDs. Atomic publication prevents a partial file from appearing as a valid
-backup or a parallel attempt from overwriting an existing file.
+The JSON file preserves Strava's list summary, detailed activity response and
+available streams. The FIT Activity file reconstructs one session and lap from
+the summary, with UTC-timestamped records for available GPS, altitude, distance,
+speed, heart rate, cadence, power and temperature samples. It uses elapsed time
+for the FIT timer because Strava's API does not expose the device timer.
+Metadata such as the title, description and visibility is available in JSON.
+The [Strava FIT upload documentation] describes the fields Strava uses and the
+metadata that can be set separately during upload. Unknown sports use a
+generic FIT sport.
+
+Manual entries and activities without a time stream get a summary-only FIT.
+Strava recovery of those workouts may require recreating them manually with
+the JSON values. Strava can reject duplicate uploads. Use Strava's [account
+export][account export] for original device files, photos and account records.
+
+Each file is published atomically with mode 600. Both files together mark an
+activity as complete. During the next full sync, listed activities that
+already have a JSON snapshot but lack their FIT file are converted from the
+saved snapshot without extra detail or stream calls. A retry after a failed
+FIT write uses the same JSON. Existing complete pairs are kept with their
+original contents and timestamps.
 
 The hourly refresh lists the full history so late arrivals can be found. It
 checks the filesystem before making detail or stream requests. A new recorded
@@ -183,7 +200,10 @@ Chromium loaded the local dashboard and its CSS and JavaScript returned HTTP 200
 The smoke test uses temporary MongoDB databases, an isolated Redis quota
 key and temporary archive files. It exercises the dashboard, OAuth callback
 with mocked tokens, worker retry after a mocked 429, private and manual
-activities, and repeated sync deduplication. The scheduler and worker were
+activities, repeated sync deduplication and regeneration of a missing FIT
+from JSON. With the optional `fitdecode` package on the test Python path, the
+smoke test also checks the FIT CRC, timestamps, coordinates, sensor fields
+and session totals using an independent reader. The scheduler and worker were
 also verified with a synthetic job through RabbitMQ. Live Strava OAuth and
 the real backfill still require your credentials.
 
@@ -195,5 +215,7 @@ cache is capped at 256 MiB and RabbitMQ uses two Erlang schedulers and a
 [My API Application]: https://www.strava.com/settings/api
 [getting started guide]: https://developers.strava.com/docs/getting-started/
 [Strava rate limits]: https://developers.strava.com/docs/rate-limits/
-[Strava API Agreement]: https://www.strava.com/legal/api_policy
+[Strava API Agreement]: https://www.strava.com/legal/api
+[Strava API Policy]: https://www.strava.com/legal/api_policy
 [account export]: https://support.strava.com/en-us/articles/15401919-how-do-i-export-my-strava-data
+[Strava FIT upload documentation]: https://developers.strava.com/docs/uploads/

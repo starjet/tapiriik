@@ -42,6 +42,10 @@ class ArchiveTests(TestCase):
             modules[name] = module
         with mock.patch.dict(sys.modules, modules):
             self.adapter = load_module("local_archive", SERVICES / "local_archive.py").LocalArchiveService()
+        render = mock.patch.object(self.adapter, "_render_fit",
+                                   side_effect=lambda source, payload: payload["summary"]["name"].encode())
+        render.start()
+        self.addCleanup(render.stop)
         self.source = SimpleNamespace(ExternalID=1, Service=SimpleNamespace(ID="strava"), _id="strava")
         self.destination = SimpleNamespace(ExternalID=1)
 
@@ -59,8 +63,9 @@ class ArchiveTests(TestCase):
         self.adapter.UploadActivity(self.destination, self.activity("second"))
         self.adapter.UploadActivity(self.destination, self.activity("distinct", activity_id=3))
         paths = sorted((self.root / "1").iterdir())
-        self.assertEqual([path.name for path in paths], ["2.json", "3.json"])
-        record = json.loads(paths[0].read_text())
+        self.assertEqual([path.name for path in paths], ["2.fit", "2.json", "3.fit", "3.json"])
+        record = json.loads(paths[1].read_text())
+        self.assertEqual(paths[0].read_bytes(), b"first")
         self.assertEqual(record["summary"]["name"], "first")
         self.assertEqual(record["streams"]["time"]["data"], [0, 1])
         self.assertEqual(paths[0].stat().st_mode & 0o777, 0o600)
@@ -69,9 +74,20 @@ class ArchiveTests(TestCase):
         with ThreadPoolExecutor(max_workers=4) as executor:
             list(executor.map(lambda number: self.adapter.UploadActivity(
                 self.destination, self.activity(str(number))), range(8)))
-        paths = list((self.root / "1").iterdir())
-        self.assertEqual([path.name for path in paths], ["2.json"])
-        self.assertEqual(json.loads(paths[0].read_text())["detail"]["id"], 2)
+        paths = sorted((self.root / "1").iterdir())
+        self.assertEqual([path.name for path in paths], ["2.fit", "2.json"])
+        snapshot = json.loads(paths[1].read_text())
+        self.assertEqual(paths[0].read_text(), snapshot["summary"]["name"])
+
+    def test_failed_fit_is_retried_from_original_json(self):
+        activity = self.activity("original")
+        with mock.patch.object(self.adapter, "_render_fit", side_effect=ValueError):
+            with self.assertRaises(ValueError):
+                self.adapter.UploadActivity(self.destination, activity)
+        self.assertFalse(self.adapter.HasActivity(self.destination, activity, self.source))
+        self.adapter.UploadActivity(self.destination, self.activity("later"))
+        self.assertTrue(self.adapter.HasActivity(self.destination, activity, self.source))
+        self.assertEqual((self.root / "1" / "2.fit").read_bytes(), b"original")
 
     def test_serialization_error_leaves_no_finished_or_temporary_file(self):
         activity = self.activity("invalid")

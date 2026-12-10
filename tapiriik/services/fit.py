@@ -13,12 +13,14 @@ class FITManufacturer:
 
 class FITEvent:
 	Timer = 0
+	Session = 8
 	Lap = 9
 	Activity = 26
 
 class FITEventType:
 	Start = 0
 	Stop = 1
+	StopAll = 4
 
 # It's not a coincidence that these enums match the ones in interchange perfectly
 class FITLapIntensity:
@@ -85,6 +87,7 @@ class FITMessageGenerator:
 		self._types = {}
 		self._messageTemplates = {}
 		self._definitions = {}
+		self._nextDefinition = 0
 		self._result = []
 		# All our convience functions for preparing the field types to be packed.
 		def stringFormatter(input):
@@ -120,7 +123,7 @@ class FITMessageGenerator:
 			# SINT32
 			if input is None:
 				return struct.pack("<i", 0x7FFFFFFF) # FIT-defined invalid value
-			return struct.pack("<i", round(input * (2 ** 31 / 180)))
+			return struct.pack("<i", round((-180 if input == 180 else input) * (2 ** 31 / 180)))
 		def versionFormatter(input):
 			# UINT16
 			if input is None:
@@ -175,6 +178,7 @@ class FITMessageGenerator:
 			1, "hardware_version", "uint8")
 
 		defMsg("activity", 34,
+			0, "total_timer_time", "duration_msec",
 			253, "timestamp", "date_time",
 			1, "num_sessions", "uint16",
 			2, "type", "enum",
@@ -320,8 +324,8 @@ class FITMessageGenerator:
 
 		# If not, create a new local message type with these fields
 		if not active_definition:
-			active_definition_no = len(self._definitions)
-			active_definition = self._defineMessage(active_definition_no, globalDefn, localFieldNamesSet)
+			active_definition = self._defineMessage(self._nextDefinition, globalDefn, localFieldNamesSet)
+			self._nextDefinition = (self._nextDefinition + 1) % 16
 
 		if compressTS and active_definition.Number > 3:
 			raise Exception("Can't use compressed timestamp when local message number > 3")
@@ -397,7 +401,7 @@ class FITIO:
 	def Parse(raw_file):
 		raise Exception("Not implemented")
 
-	def Dump(act, drop_pauses=False):
+	def Dump(act, drop_pauses=False, timer_events=False):
 		def toUtc(ts):
 			if ts.tzinfo:
 				return ts.astimezone(pytz.utc).replace(tzinfo=None)
@@ -479,6 +483,8 @@ class FITIO:
 		_mapStat(session_stats, "avg_temperature", act.Stats.Temperature.asUnits(ActivityStatisticUnit.DegreesCelcius).Average)
 		_mapStat(session_stats, "max_temperature", act.Stats.Temperature.asUnits(ActivityStatisticUnit.DegreesCelcius).Max)
 
+		if timer_events:
+			fmg.GenerateMessage("event", timestamp=toUtc(act.StartTime), event=FITEvent.Timer, event_type=FITEventType.Start)
 		inPause = False
 		for lap in act.Laps:
 			for wp in lap.Waypoints:
@@ -556,12 +562,17 @@ class FITIO:
 					LapTriggerMethod.SessionEnd: FITLapTriggerMethod.SessionEnd,
 					LapTriggerMethod.FitnessEquipment: FITLapTriggerMethod.FitnessEquipment,
 				})[lap.Trigger]
-			fmg.GenerateMessage("lap", timestamp=toUtc(lap.EndTime), start_time=toUtc(lap.StartTime), event=FITEvent.Lap, event_type=FITEventType.Start, sport=sport, **lap_stats)
+			if timer_events and lap is act.Laps[-1]:
+				fmg.GenerateMessage("event", timestamp=toUtc(act.EndTime), event=FITEvent.Timer, event_type=FITEventType.StopAll)
+			fmg.GenerateMessage("lap", timestamp=toUtc(lap.EndTime), start_time=toUtc(lap.StartTime), event=FITEvent.Lap, event_type=FITEventType.Stop if timer_events else FITEventType.Start, sport=sport, **lap_stats)
 
 
 		# These need to be at the end for Strava
-		fmg.GenerateMessage("session", timestamp=toUtc(act.EndTime), start_time=toUtc(act.StartTime), sport=sport, sub_sport=subSport, event=FITEvent.Timer, event_type=FITEventType.Start, **session_stats)
-		fmg.GenerateMessage("activity", timestamp=toUtc(act.EndTime), local_timestamp=act.EndTime.replace(tzinfo=None), num_sessions=1, type=FITActivityType.GENERIC, event=FITEvent.Activity, event_type=FITEventType.Stop)
+		fmg.GenerateMessage("session", timestamp=toUtc(act.EndTime), start_time=toUtc(act.StartTime), sport=sport, sub_sport=subSport, event=FITEvent.Session if timer_events else FITEvent.Timer, event_type=FITEventType.Stop if timer_events else FITEventType.Start, **session_stats)
+		activity_stats = {}
+		if timer_events:
+			activity_stats["total_timer_time"] = session_stats.get("total_timer_time")
+		fmg.GenerateMessage("activity", timestamp=toUtc(act.EndTime), local_timestamp=act.EndTime.replace(tzinfo=None), num_sessions=1, type=FITActivityType.GENERIC, event=FITEvent.Activity, event_type=FITEventType.Stop, **activity_stats)
 
 		records = fmg.GetResult()
 		header = FITIO._generateHeader(len(records))
